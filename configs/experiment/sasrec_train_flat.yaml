@@ -1,0 +1,224 @@
+# @package _global_
+data_dir: ???
+item_vocab_size: ???
+hidden_size: 256
+num_attention_heads: 2
+num_hidden_layers: 2
+intermediate_size: 512
+max_seq_length: 50
+
+seed: 42
+task_name: train
+id: ${now:%Y-%m-%d}/${now:%H-%M-%S}
+tags:
+- amazon
+- sasrec
+- sequential-recommendation
+
+extras:
+  ignore_warnings: false
+  enforce_tags: true
+  print_config: true
+
+paths:
+  root_dir: .
+  data_dir: ${data_dir}
+  log_dir: ${paths.root_dir}/logs
+  output_dir: ${hydra:runtime.output_dir}
+  work_dir: ${hydra:runtime.cwd}
+
+logger:
+  wandb:
+    project: grid-sasrec
+    name: sasrec-train-${now:%Y-%m-%d-%H-%M-%S}
+    tags: ${tags}
+  tensorboard:
+    _target_: lightning.pytorch.loggers.TensorBoardLogger
+    save_dir: ${paths.log_dir}
+    name: sasrec-train
+    version: ${now:%Y-%m-%d_%H-%M-%S}
+    default_hp_metric: true
+
+callbacks:
+  model_checkpoint:
+    _target_: lightning.pytorch.callbacks.ModelCheckpoint
+    monitor: val_loss
+    save_top_k: 3
+    mode: min
+    dirpath: ${paths.output_dir}/checkpoints
+    filename: sasrec-{epoch:02d}-{val_loss:.4f}
+    auto_insert_metric_name: true
+    save_last: true
+  early_stopping:
+    _target_: lightning.pytorch.callbacks.EarlyStopping
+    monitor: val_loss
+    mode: min
+    patience: 5
+    min_delta: 0.001
+  learning_rate_monitor:
+    _target_: lightning.pytorch.callbacks.LearningRateMonitor
+    logging_interval: step
+    log_momentum: true
+
+model:
+  _target_: src.models.modules.sasrec_module.SASRecModule
+  item_vocab_size: ${item_vocab_size}
+  hidden_size: ${hidden_size}
+  num_attention_heads: ${num_attention_heads}
+  num_hidden_layers: ${num_hidden_layers}
+  intermediate_size: ${intermediate_size}
+  hidden_dropout_prob: 0.1
+  attention_probs_dropout_prob: 0.1
+  max_seq_length: ${max_seq_length}
+  padding_idx: 0
+  loss_function:
+    _target_: torch.nn.CrossEntropyLoss
+    ignore_index: 0
+  optimizer:
+    _target_: torch.optim.AdamW
+    lr: 0.001
+    betas: [0.9, 0.999]
+    weight_decay: 0.0001
+  scheduler:
+    _target_: torch.optim.lr_scheduler.StepLR
+    step_size: 10
+    gamma: 0.1
+  evaluator:
+    _target_: src.utils.evaluation.SequenceEvaluator
+    metrics:
+    - hit_rate@10
+    - ndcg@10
+    - recall@20
+
+
+data_loading:
+  tokenizer_config:
+    max_length: ${max_seq_length}
+    padding: max_length
+    truncation: true
+    add_special_tokens: false
+    tokenizer:
+      _target_: src.utils.tokenizers.ItemIdTokenizer
+      padding_idx: 0
+      item_vocab_size: ${item_vocab_size}
+
+  features_config:
+    features:
+    - name: input_ids
+      type:
+        _target_: torch.__dict__.get
+        _args_:
+        - int32
+      is_sequence: true
+    - name: labels
+      type:
+        _target_: torch.__dict__.get
+        _args_:
+        - int32
+      is_sequence: true
+    - name: attention_mask
+      type:
+        _target_: torch.__dict__.get
+        _args_:
+        - int32
+      is_sequence: true
+    - name: item_ids
+      type:
+        _target_: torch.__dict__.get
+        _args_:
+        - int32
+      is_item_ids: true
+
+  dataset_config:
+    dataset:
+      _target_: src.data.loading.components.interfaces.SequenceDatasetConfig
+      item_id_field: item_ids
+      keep_item_id: true
+      iterate_per_row: true
+      data_iterator:
+        _target_: src.data.loading.components.iterators.TFRecordIterator
+      features_to_consider:
+      - input_ids
+      - labels
+      - attention_mask
+      - item_ids
+      preprocessing_functions:
+      - _target_: src.data.loading.components.pre_processing.filter_features_to_consider
+        _partial_: true
+      - _target_: src.data.loading.components.pre_processing.convert_to_dense_numpy_array
+        _partial_: true
+      - _target_: src.data.loading.components.pre_processing.convert_fields_to_tensors
+        _partial_: true
+      - _target_: src.data.loading.components.pre_processing.create_sequence_attention_mask
+        _partial_: true
+        sequence_field: input_ids
+        padding_idx: 0
+
+  datamodule:
+    _target_: src.data.loading.datamodules.sequence_datamodule.SequenceDataModule
+    train_dataloader_config:
+      _target_: src.data.loading.components.interfaces.SequenceDataloaderConfig
+      dataset_class:
+        _target_: src.data.loading.components.dataloading.UnboundedSequenceIterable
+        _partial_: true
+      data_folder: ${paths.data_dir}/train
+      should_shuffle_rows: true
+      batch_size_per_device: 32
+      num_workers: 4
+      assign_files_by_size: true
+      timeout: 60
+      drop_last: true
+      pin_memory: true
+      persistent_workers: true
+      collate_fn:
+        _target_: src.data.loading.components.collate_functions.collate_fn_sequences
+        _partial_: true
+        item_id_field: item_ids
+        feature_to_input_name:
+          input_ids: input_ids
+          labels: labels
+          attention_mask: attention_mask
+          item_ids: item_ids
+      dataset_config: ${data_loading.dataset_config.dataset}
+    val_dataloader_config:
+      _target_: src.data.loading.components.interfaces.SequenceDataloaderConfig
+      dataset_class:
+        _target_: src.data.loading.components.dataloading.UnboundedSequenceIterable
+        _partial_: true
+      data_folder: ${paths.data_dir}/validation
+      should_shuffle_rows: false
+      batch_size_per_device: 64
+      num_workers: 4
+      assign_files_by_size: true
+      timeout: 60
+      drop_last: false
+      pin_memory: true
+      persistent_workers: true
+      collate_fn:
+        _target_: src.data.loading.components.collate_functions.collate_fn_sequences
+        _partial_: true
+        item_id_field: item_ids
+        feature_to_input_name:
+          input_ids: input_ids
+          labels: labels
+          attention_mask: attention_mask
+          item_ids: item_ids
+      dataset_config: ${data_loading.dataset_config.dataset}
+
+trainer:
+  _target_: lightning.pytorch.trainer.Trainer
+  default_root_dir: ${paths.output_dir}
+  min_steps: 0
+  max_steps: -1
+  max_epochs: 30
+  accelerator: gpu
+  devices: -1
+  num_nodes: 1
+  precision: 32
+  log_every_n_steps: 50
+  val_check_interval: 0.25
+  check_val_every_n_epoch: 1
+  gradient_clip_val: 1.0
+  gradient_clip_algorithm: norm
+  deterministic: true
+  detect_anomaly: false

@@ -55,7 +55,7 @@ autopage==0.5.2
     # via cliff
 billiard==4.2.1
     # via celery
-bitsandbytes==0.46.0
+# bitsandbytes==0.46.0
     # via -r requirements.in
 cachetools==5.5.2
     # via google-auth
